@@ -32,60 +32,90 @@ function PlannerContent() {
   const [feedbackRating, setFeedbackRating] = useState<number>(0);
   const [feedbackHistory, setFeedbackHistory] = useState<any[]>([]);
 
-  useEffect(() => {
-    const loadPlan = async (cropName: string) => {
-      setLoading(true);
-      try {
-        const data = await generateTaskPlan(cropName);
-        if (data && data.plan) {
-          setPlan(data.plan);
-        }
-      } catch (err) {
-        console.error(err);
-      } finally {
-        setLoading(false);
+  const loadPlan = async (cropName: string) => {
+    setLoading(true);
+    try {
+      const data = await generateTaskPlan(cropName);
+      if (data && data.plan) {
+        setPlan(data.plan);
+        localStorage.setItem("cropTaskPlan", JSON.stringify(data.plan));
       }
-    };
+    } catch (err) {
+      console.error(err);
+    } finally {
+      setLoading(false);
+    }
+  };
 
+  useEffect(() => {
     const c = cropParam || localStorage.getItem("recommendedCrop") || "Paddy";
     const size = parseFloat(localStorage.getItem("landSize") || "1");
     
-    let currentHistory: any[] = [];
+    // Detect page refresh to clear session data as requested
+    const entries = performance.getEntriesByType("navigation");
+    const isRefresh = entries.length > 0 && (entries[0] as PerformanceNavigationTiming).type === "reload";
+
+    if (isRefresh) {
+      sessionStorage.removeItem("cropWorksheetData");
+      sessionStorage.removeItem("cropStartDate");
+      sessionStorage.removeItem("cropManualDay");
+      // Optionally keep language
+    }
+
+    const lastCrop = sessionStorage.getItem("lastViewedCrop");
+    const isNewCrop = lastCrop && lastCrop !== c;
+
+    if (isNewCrop) {
+      // Clear data for new crop selection
+      setWorksheetData(null);
+      setStartDate("");
+      setManualDay("");
+      sessionStorage.removeItem("cropWorksheetData");
+      sessionStorage.removeItem("cropStartDate");
+      sessionStorage.removeItem("cropManualDay");
+    } else {
+      // Restore data from sessionStorage (persists across internal navigation but lost on refresh)
+      const storedStart = sessionStorage.getItem("cropStartDate");
+      if (storedStart) setStartDate(storedStart);
+
+      const storedManualDay = sessionStorage.getItem("cropManualDay");
+      if (storedManualDay) setManualDay(storedManualDay);
+
+      const storedWorksheet = sessionStorage.getItem("cropWorksheetData");
+      if (storedWorksheet) {
+        try {
+          setWorksheetData(JSON.parse(storedWorksheet));
+        } catch (e) {}
+      }
+    }
+    
+    sessionStorage.setItem("lastViewedCrop", c);
+
+    // Task stages (plan) can stay in localStorage as they are static dataset lookups, 
+    // but the user's current session worksheet and date are transient.
+    const storedPlan = localStorage.getItem("cropTaskPlan");
+    if (storedPlan) {
+      try {
+        setPlan(JSON.parse(storedPlan));
+      } catch (e) {}
+    }
+
     const storedHistory = localStorage.getItem("cropFeedbackHistory");
     if (storedHistory) {
       try {
-        currentHistory = JSON.parse(storedHistory);
-        setFeedbackHistory(currentHistory);
+        setFeedbackHistory(JSON.parse(storedHistory));
       } catch (e) {}
     }
 
-    const storedStart = localStorage.getItem("cropStartDate");
-    if (storedStart) {
-      setStartDate(storedStart);
-    }
-
-    const storedManualDay = localStorage.getItem("cropManualDay");
-    if (storedManualDay) {
-      setManualDay(storedManualDay);
-    }
-
-    const storedLang = localStorage.getItem("cropWorksheetLanguage");
+    const storedLang = localStorage.getItem("cropWorksheetLanguage") || sessionStorage.getItem("cropWorksheetLanguage");
     if (storedLang) {
       setWorksheetLanguage(storedLang);
-    }
-
-    const storedWorksheet = localStorage.getItem("cropWorksheetData");
-    if (storedWorksheet) {
-      try {
-        setWorksheetData(JSON.parse(storedWorksheet));
-      } catch (e) {}
     }
 
     setCrop(c);
     setLandSize(size);
     loadPlan(c);
 
-    // Removed automatic generation on mount
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cropParam]);
 
@@ -94,7 +124,7 @@ function PlannerContent() {
 
   const handleStartTracking = () => {
     if (!startDate && !manualDay) return alert("Please select a start date or enter current day number.");
-    if (startDate) localStorage.setItem("cropStartDate", startDate);
+    if (startDate) sessionStorage.setItem("cropStartDate", startDate);
     loadWorksheet(crop, startDate, worksheetLanguage, manualDay, feedbackHistory);
   };
 

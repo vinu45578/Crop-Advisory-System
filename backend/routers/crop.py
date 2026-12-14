@@ -7,24 +7,36 @@ import os
 router = APIRouter()
 
 MODEL_PATH = "ml/crop_model.joblib"
-ENCODER_PATH = "ml/label_encoder.joblib"
+CROP_CLASSES_PATH = "ml/crop_classes.joblib"
 DIST_ENCODER_PATH = "ml/district_encoder.joblib"
 
 # Load models globally if available
 try:
-    if os.path.exists(MODEL_PATH) and os.path.exists(ENCODER_PATH) and os.path.exists(DIST_ENCODER_PATH):
+    if os.path.exists(MODEL_PATH) and os.path.exists(CROP_CLASSES_PATH) and os.path.exists(DIST_ENCODER_PATH):
         model = joblib.load(MODEL_PATH)
-        encoder = joblib.load(ENCODER_PATH)
+        crop_classes = joblib.load(CROP_CLASSES_PATH)
         dist_encoder = joblib.load(DIST_ENCODER_PATH)
     else:
         model = None
-        encoder = None
+        crop_classes = None
         dist_encoder = None
 except Exception as e:
     model = None
-    encoder = None
+    crop_classes = None
     dist_encoder = None
     print(f"Error loading model: {e}")
+
+# Load dataset for Hybrid AI Guardrails (Fact-Checker)
+try:
+    if os.path.exists("../Karnataka_Kharif_crop_Final_Data.csv"):
+        df_rules = pd.read_csv("../Karnataka_Kharif_crop_Final_Data.csv")
+    elif os.path.exists("Karnataka_Kharif_crop_Final_Data.csv"):
+        df_rules = pd.read_csv("Karnataka_Kharif_crop_Final_Data.csv")
+    else:
+        df_rules = None
+except Exception as e:
+    df_rules = None
+    print(f"Error loading rules CSV: {e}")
 
 class CropRequest(BaseModel):
     N: float
@@ -40,7 +52,7 @@ def predict_crop(data: CropRequest):
     """
     Predicts the best crop given N, P, K, temperature, humidity, and rainfall.
     """
-    if model is None or encoder is None or dist_encoder is None:
+    if model is None or crop_classes is None or dist_encoder is None:
         raise HTTPException(status_code=500, detail="ML Model not loaded.")
     
     # Safe encoding for district
@@ -76,28 +88,59 @@ def predict_crop(data: CropRequest):
     }])
     
     try:
-        # Predict probability
-        probs = model.predict_proba(input_df)[0]
+        # Predict probability. Multi-Label RF returns a list of arrays.
+        raw_probs = model.predict_proba(input_df)
         
-        # Get top 3 classes
-        top_indices = probs.argsort()[-3:][::-1]
+        # Compile list of (crop_name, probability_of_1)
+        crop_probs = []
+        for i, crop_name in enumerate(crop_classes):
+            # scikit-learn standard for multi-output: raw_probs[i] is an array of shape (1, 2)
+            # where [0][1] is the probability of class 1. (Sometimes if a class never had a 0, it's shape (1,1))
+            try:
+                prob = raw_probs[i][0][1]
+            except IndexError:
+                prob = raw_probs[i][0][0]
+            crop_probs.append((crop_name, prob))
+            
+        # Sort descending by probability to get top 3
+        crop_probs.sort(key=lambda x: x[1], reverse=True)
+        top_3_crops = crop_probs[:3]
         
         recommendations = []
-        baseline = 1.0 / len(encoder.classes_)
         
-        for idx in top_indices:
-            raw_confidence = probs[idx]
-            if raw_confidence > baseline:
-                # Scale it
-                relative_confidence = min((raw_confidence - baseline) / (0.6 - baseline), 1.0)
-                relative_confidence = max(relative_confidence, 0.4)
-            else:
-                relative_confidence = raw_confidence
+        # User input mapping for fact-checking
+        input_map = {
+            'Soil Nitrogen': data.N,
+            'Soil Phosphorus': data.P,
+            'Soil Potassium': data.K,
+            'Temperature': data.temperature,
+            'Rainfall': data.rainfall,
+            'Humidity': data.humidity
+        }
+        
+        for crop_name, raw_confidence in top_3_crops:
+            # We don't artificially scale anymore because multi-label generates native independent 0-100% confidence!
+            relative_confidence = min(max(raw_confidence, 0.0), 1.0)
                 
-            crop_name = encoder.inverse_transform([idx])[0]
+            warnings = []
+            
+            # Hybrid AI Fact-Checker Guardrails
+            if df_rules is not None:
+                crop_rules = df_rules[df_rules['Crop'].str.lower() == crop_name.lower()]
+                for attr_name, user_val in input_map.items():
+                    attr_data = crop_rules[crop_rules['Attribute'] == attr_name]
+                    if not attr_data.empty:
+                        min_val = pd.to_numeric(attr_data.iloc[0]['Min_Value'], errors='coerce')
+                        max_val = pd.to_numeric(attr_data.iloc[0]['Max_Value'], errors='coerce')
+                        if pd.notna(max_val) and user_val > max_val:
+                            warnings.append(f"Your {attr_name} ({user_val}) is too high for this crop. Max allowed is {max_val}.")
+                        elif pd.notna(min_val) and user_val < min_val:
+                            warnings.append(f"Your {attr_name} ({user_val}) is too low for this crop. Min required is {min_val}.")
+                            
             recommendations.append({
                 "crop": crop_name,
-                "confidence": float(relative_confidence)
+                "confidence": float(relative_confidence),
+                "warnings": warnings
             })
         
         return {

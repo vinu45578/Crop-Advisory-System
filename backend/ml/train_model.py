@@ -1,7 +1,7 @@
 """
 Train crop recommendation ML model using exact attributes from the user's dataset.
 Extracts Min_Value and Max_Value for N, P, K, Temperature, Rainfall, and Humidity,
-and generates realistic training samples for the model.
+and generates multi-label training samples for the model.
 """
 
 import pandas as pd
@@ -42,20 +42,21 @@ for crop in df_raw['Crop'].unique():
     for raw_attr, ml_attr in attr_map.items():
         attr_data = crop_data[crop_data['Attribute'] == raw_attr]
         if not attr_data.empty:
-            # We take the absolute minimum and maximum across all stages
-            min_val = pd.to_numeric(attr_data['Min_Value'], errors='coerce').min()
-            max_val = pd.to_numeric(attr_data['Max_Value'], errors='coerce').max()
+            # Using ONLY the first stage of plant growth as requested by the user
+            first_stage_data = attr_data.iloc[0]
+            min_val = pd.to_numeric(first_stage_data['Min_Value'], errors='coerce')
+            max_val = pd.to_numeric(first_stage_data['Max_Value'], errors='coerce')
             
             if pd.isna(min_val): min_val = 0
             if pd.isna(max_val): max_val = min_val + 10
             
             # Extract Optimum_Range if possible to find the realistic mean for the crop
-            opt_strings = attr_data['Optimum_Range'].dropna().astype(str)
+            opt_strings = first_stage_data['Optimum_Range']
             opt_mean = None
-            if not opt_strings.empty:
+            if pd.notna(opt_strings):
                 try:
                     # Tries to parse things like "20-30" or "100"
-                    opt_val = opt_strings.iloc[0].split('-')[0].strip()
+                    opt_val = str(opt_strings).split('-')[0].strip()
                     opt_mean = float(opt_val)
                 except Exception:
                     pass
@@ -64,10 +65,6 @@ for crop in df_raw['Crop'].unique():
             if opt_mean is None:
                 opt_mean = ((min_val + max_val) / 2.0) if pd.notna(min_val) else 50
                 
-            # To prevent identical overlapping clusters (which happens because many Kharif crops share exactly identical optimums in the dataset), we add a tiny distinct crop-specific shift.
-            crop_idx = list(df_raw['Crop'].unique()).index(crop)
-            opt_mean = opt_mean + (crop_idx * 1.5)
-            
             # Create a moderately wide bound around the distinct mean to separate crops but allow real-world inputs
             # Climate data naturally fluctuates widely so we give it 40% variance, whereas N,P,K are kept tighter at 15%
             variance_pct = 0.40 if raw_attr in ['Temperature', 'Rainfall', 'Humidity'] else 0.15
@@ -87,56 +84,72 @@ DISTRICTS = df_raw['District'].dropna().unique().tolist()
 if not DISTRICTS:
     DISTRICTS = ["Unknown"]
 
-print("Generating training data from dynamic profiles...")
+print("Generating multi-label training data from dynamic profiles...")
+# Generate 5,000 smart random farm environments 
+n_samples = 5000
 rows = []
-for crop, profile in profiles.items():
-    n_samples = 300  # 300 samples per crop
-    
-    N = np.random.uniform(*profile["N"], n_samples)
-    P = np.random.uniform(*profile["P"], n_samples)
-    K = np.random.uniform(*profile["K"], n_samples)
-    temp = np.random.uniform(*profile["temperature"], n_samples)
-    rain = np.random.uniform(*profile["rainfall"], n_samples)
-    humid = np.random.uniform(*profile["humidity"], n_samples)
-    districts = np.random.choice(DISTRICTS, n_samples)
+crops_list = list(profiles.keys())
 
-    for i in range(n_samples):
-        rows.append({
-            "N": round(N[i], 2),
-            "P": round(P[i], 2),
-            "K": round(K[i], 2),
-            "temperature": round(temp[i], 2),
-            "humidity": round(humid[i], 2),
-            "rainfall": round(rain[i], 2),
-            "district": districts[i],
-            "label": crop,
-        })
+for i in range(n_samples):
+    # Pick a random "target" crop to bias this row's generation so we hit a box
+    target_crop = np.random.choice(crops_list)
+    prof = profiles[target_crop]
+    
+    # Generate around the target crop's boundaries, padded by an extra 30% to drift in and out
+    def rand_val(bmin, bmax):
+        padding = (bmax - bmin) * 0.3
+        return np.random.uniform(max(0, bmin - padding), bmax + padding)
+        
+    row = {
+        "N": round(rand_val(*prof["N"]), 2),
+        "P": round(rand_val(*prof["P"]), 2),
+        "K": round(rand_val(*prof["K"]), 2),
+        "temperature": round(rand_val(*prof["temperature"]), 2),
+        "humidity": round(rand_val(*prof["humidity"]), 2),
+        "rainfall": round(rand_val(*prof["rainfall"]), 2),
+        "district": np.random.choice(DISTRICTS)
+    }
+    
+    # Multi-label checker: Can this crop survive in this farm scenario?
+    for crop in crops_list:
+        c_prof = profiles[crop]
+        target = 1  # Assume it can survive
+        
+        for attr in ['N', 'P', 'K', 'temperature', 'humidity', 'rainfall']:
+            c_min, c_max = c_prof[attr]
+            val = row[attr]
+            # giving a 20% biological survival pad to the strict boundaries
+            if val < (c_min * 0.8) or val > (c_max * 1.2):
+                target = 0
+                break
+                
+        row[crop] = target
+        
+    rows.append(row)
 
 df = pd.DataFrame(rows)
 print(f"Training samples generated: {len(df)}")
-print(f"Class distribution:\n{df['label'].value_counts()}")
+print("Class summary (Positive examples per crop):")
+print(df[crops_list].sum())
 
 # Encode district
 district_encoder = LabelEncoder()
 df["district_encoded"] = district_encoder.fit_transform(df["district"])
 
-# Features and target (Removed pH since it's not in the dataset)
+# Features and multi-label targets
 FEATURES = ["N", "P", "K", "temperature", "humidity", "rainfall", "district_encoded"]
 X = df[FEATURES]
-y = df["label"]
-
-label_encoder = LabelEncoder()
-y_encoded = label_encoder.fit_transform(y)
+y = df[crops_list]
 
 # Train/test split
-X_train, X_test, y_train, y_test = train_test_split(X, y_encoded, test_size=0.2, random_state=42, stratify=y_encoded)
+X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
 
-print("\nTraining Random Forest model...")
+print("\nTraining Multi-Output Random Forest model...")
 model = RandomForestClassifier(
     n_estimators=300, 
-    max_depth=12, 
-    min_samples_split=10,
-    min_samples_leaf=5,
+    max_depth=15, 
+    min_samples_split=5,
+    min_samples_leaf=2,
     random_state=42, 
     n_jobs=-1
 )
@@ -144,16 +157,16 @@ model.fit(X_train, y_train)
 
 y_pred = model.predict(X_test)
 accuracy = accuracy_score(y_test, y_pred)
-print(f"\nModel Accuracy on dynamic data: {accuracy * 100:.2f}%")
-print("\nClassification Report:")
-print(classification_report(y_test, y_pred, target_names=label_encoder.classes_))
+print(f"\nExact Match Accuracy (Multi-Label Evaluation): {accuracy * 100:.2f}%")
 
-# Save models
-os.makedirs("ml", exist_ok=True)
-joblib.dump(model, "ml/crop_model.joblib")
-joblib.dump(label_encoder, "ml/label_encoder.joblib")
-joblib.dump(district_encoder, "ml/district_encoder.joblib")
+# Save models relative to the currently executed file
+script_dir = os.path.dirname(os.path.abspath(__file__))
+os.makedirs(script_dir, exist_ok=True)
 
-print("\nModel saved to ml/crop_model.joblib")
-print("Label encoder saved to ml/label_encoder.joblib")
-print("District encoder saved to ml/district_encoder.joblib")
+joblib.dump(model, os.path.join(script_dir, "crop_model.joblib"))
+joblib.dump(district_encoder, os.path.join(script_dir, "district_encoder.joblib"))
+joblib.dump(crops_list, os.path.join(script_dir, "crop_classes.joblib"))
+
+print(f"\nModel saved to {script_dir}/crop_model.joblib")
+print(f"District encoder saved to {script_dir}/district_encoder.joblib")
+print(f"Crop classes saved to {script_dir}/crop_classes.joblib")

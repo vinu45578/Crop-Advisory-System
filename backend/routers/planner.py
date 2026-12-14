@@ -2,10 +2,49 @@ from fastapi import APIRouter
 import pandas as pd
 from pydantic import BaseModel
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 import requests
 import google.generativeai as genai
 import os
+
+# District Coordinates for Karnataka
+DISTRICT_COORDINATES = {
+    'Bagalkot': (16.1812, 75.6958),
+    'Ballari': (15.1394, 76.9214),
+    'Belagavi': (15.8497, 74.4977),
+    'Bengaluru Rural': (13.2307, 77.4981),
+    'Bengaluru Urban': (12.9716, 77.5946),
+    'Bidar': (17.9104, 77.5020),
+    'ChamarajNagar': (11.9261, 76.9400),
+    'Chikkaballapur': (13.4355, 77.7275),
+    'Chikkamagaluru': (13.3161, 75.7720),
+    'Chikkamägaluru': (13.3161, 75.7720), 
+    'Chitradurga': (14.2251, 76.4005),
+    'Chltradurga': (14.2251, 76.4005), 
+    'DakshinaKannada': (12.8700, 74.8800),
+    'Davangere': (14.4644, 75.9218),
+    'Dharwad': (15.4589, 75.0078),
+    'Dha rwad': (15.4589, 75.0078), 
+    'Gadag': (15.4246, 75.6268),
+    'Hasan': (13.0072, 76.1029),
+    'Haveri': (14.7954, 75.4019),
+    'Kalaburgi': (17.3297, 76.8343),
+    'Kodagu': (12.4244, 75.7382),
+    'Kolar': (13.1363, 78.1291),
+    'Koppal': (15.3463, 76.1554),
+    'Mandya': (12.5218, 76.8951),
+    'Mysuru': (12.2958, 76.6394),
+    'Raichur': (16.2076, 77.3556),
+    'Ramanagara': (12.7150, 77.2813),
+    'Shivamogga': (13.9299, 75.5681),
+    'Shjvamogga': (13.9299, 75.5681), 
+    'Tumakuru': (13.3392, 77.1140),
+    'Udupi': (13.3409, 74.7421),
+    'UttarKannada': (14.7997, 74.8193),
+    'Vijayanagara': (15.1394, 76.9214),
+    'Vijayapura': (16.8302, 75.7100),
+    'Yadgiri': (16.7679, 77.1352),
+}
 
 router = APIRouter()
 
@@ -141,17 +180,27 @@ def generate_daily_worksheet(data: WorksheetRequest):
     if df.empty:
         return {"error": "Dataset not loaded"}
     
-    # 1. Calculate elapsed days
+    # 1. Calculate elapsed days and target date
     elapsed_days: int = 0
-    if data.day_number is not None:
-        elapsed_days = data.day_number
-    else:
-        try:
+    target_date = datetime.now()
+    try:
+        if data.start_date:
             start = datetime.strptime(data.start_date, "%Y-%m-%d")
-            today = datetime.now()
+        else:
+            start = target_date # Fallback to today
+            
+        today = datetime.now()
+        if data.day_number is not None:
+            elapsed_days = data.day_number
+            target_date = start + timedelta(days=elapsed_days)
+        else:
             elapsed_days = (today - start).days
-        except ValueError:
-            return {"error": "Invalid date format, use YYYY-MM-DD"}
+            if elapsed_days < 0:
+                target_date = start # Use the future start date as the target
+            else:
+                target_date = today # Default to today if tracking normally
+    except ValueError:
+        return {"error": "Invalid date format, use YYYY-MM-DD"}
 
     # 2. Map elapsed days to the current stage
     crop_df = df[df['Crop'].str.lower() == data.crop.lower()].drop_duplicates(subset=['Stage'])
@@ -164,29 +213,47 @@ def generate_daily_worksheet(data: WorksheetRequest):
     if elapsed_days < 0:
         stage_idx = 0
         current_stage = stages[0]
-        days_context = f"The user plans to START growing {data.crop} on {data.start_date} (in {abs(elapsed_days)} days). Give them preparation tasks."
+        days_context = f"The user plans to START growing {data.crop} on {data.start_date} (in {abs(elapsed_days)} days). Provide preparation tasks for {target_date.strftime('%Y-%m-%d')}."
     else:
         stage_idx = min(elapsed_days // 25, len(stages) - 1)
         current_stage = stages[stage_idx]
-        days_context = f"The user started growing {data.crop} on {data.start_date} ({elapsed_days} days ago)."
+        days_context = f"The user started growing {data.crop} on {data.start_date} ({elapsed_days} days ago). Planning for date: {target_date.strftime('%Y-%m-%d')}."
     
     # Get the dataset row for context
     active_row = crop_df.iloc[stage_idx]
-    optimum_temp = active_row['Optimum_Range'] # typically temperature is the first row of a stage
+    optimum_temp = active_row['Optimum_Range']
 
-    # 3. Fetch Weather Forecast from Open-Meteo
-    weather_context = "Weather data unavailable."
+    # 3. Fetch Weather Forecast from Open-Meteo for the Target Date
+    weather_context = f"Weather data requested for {target_date.strftime('%Y-%m-%d')}."
+    
+    # Override lat/lon if district is in mapping
+    lat, lon = data.latitude, data.longitude
+    if data.district in DISTRICT_COORDINATES:
+        lat, lon = DISTRICT_COORDINATES[data.district]
+        
     try:
-        url = f"https://api.open-meteo.com/v1/forecast?latitude={data.latitude}&longitude={data.longitude}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto&forecast_days=3"
-        resp = requests.get(url, timeout=5)
-        if resp.status_code == 200:
-            w_data = resp.json()
-            daily = w_data.get('daily', {})
-            if daily:
-                max_t = daily.get('temperature_2m_max', [0])[0]
-                min_t = daily.get('temperature_2m_min', [0])[0]
-                rain = daily.get('precipitation_sum', [0])[0]
-                weather_context = f"Today's Forecast: Max Temp {max_t}°C, Min Temp {min_t}°C, Rainfall {rain}mm"
+        target_date_str = target_date.strftime("%Y-%m-%d")
+        # Check if date is within 16-day forecast range
+        today_date = datetime.now().date()
+        diff_days = (target_date.date() - today_date).days
+        
+        if 0 <= diff_days <= 15:
+            url = f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum&timezone=auto&start_date={target_date_str}&end_date={target_date_str}"
+            resp = requests.get(url, timeout=5)
+            if resp.status_code == 200:
+                w_data = resp.json()
+                daily = w_data.get('daily', {})
+                if daily and daily.get('temperature_2m_max'):
+                    max_t = daily['temperature_2m_max'][0]
+                    min_t = daily['temperature_2m_min'][0]
+                    rain = daily['precipitation_sum'][0]
+                    weather_context = f"Forecast for {target_date_str} in {data.district}: Max Temp {max_t}°C, Min Temp {min_t}°C, Rainfall {rain}mm"
+                else:
+                    weather_context = f"Weather forecast unavailable for {target_date_str}. Advise based on standard Karnataka seasonal conditions."
+            else:
+                weather_context = f"Weather service unavailable for {target_date_str}."
+        else:
+            weather_context = f"Weather forecast for {target_date_str} is too far in the future. Advise based on standard Karnataka seasonal conditions."
     except Exception as e:
         print("Weather fetch failed:", e)
 

@@ -18,7 +18,7 @@ export default function DashboardPage() {
   });
   const [loadingWeather, setLoadingWeather] = useState(false);
   const [loadingPrediction, setLoadingPrediction] = useState(false);
-  const [prediction, setPrediction] = useState<{ recommended_crop: string, confidence: number, top_3?: { crop: string, confidence: number }[] } | null>(null);
+  const [prediction, setPrediction] = useState<{ recommended_crop: string, confidence: number, top_3?: { crop: string, confidence: number, warnings?: string[] }[] } | null>(null);
   const [feedbackSubmitted, setFeedbackSubmitted] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
@@ -218,9 +218,20 @@ export default function DashboardPage() {
                       <Sprout className={`w-8 h-8 ${idx === 0 ? 'text-green-600 dark:text-green-400' : 'text-slate-400 dark:text-slate-500'}`} />
                     </div>
                     <h2 className="text-2xl font-extrabold text-slate-800 dark:text-white mb-1">{rec.crop}</h2>
-                    <p className={`${idx === 0 ? 'text-green-600 dark:text-green-400' : 'text-slate-500'} font-medium mb-6`}>Confidence: {(rec.confidence * 100).toFixed(1)}%</p>
+                    <p className={`${idx === 0 ? 'text-green-600 dark:text-green-400' : 'text-slate-500'} font-medium mb-4`}>Confidence: {(rec.confidence * 100).toFixed(1)}%</p>
                     
-                    <div className="w-full space-y-3">
+                    {rec.warnings && rec.warnings.length > 0 && (
+                      <div className="w-full text-left bg-red-50 dark:bg-red-950/30 p-3 rounded-md mb-4 flex flex-col gap-1 border border-red-100 dark:border-red-900/50">
+                        <p className="text-xs font-bold text-red-700 dark:text-red-400 mb-1">Adjustments Needed:</p>
+                        {rec.warnings.map((warning, wIdx) => (
+                           <p key={wIdx} className="text-[10px] sm:text-xs text-red-600 dark:text-red-300 leading-tight flex items-start gap-1">
+                             <span className="mt-0.5">⚠️</span> <span>{warning}</span>
+                           </p>
+                        ))}
+                      </div>
+                    )}
+                    
+                    <div className="w-full space-y-3 mt-auto">
                       <Button onClick={() => handleChooseCrop(rec.crop)} variant={idx === 0 ? "default" : "outline"} className={`w-full ${idx === 0 ? 'bg-slate-900 hover:bg-slate-800 dark:bg-white dark:text-slate-900' : ''} group`}>
                         Choose {rec.crop} <ArrowRight className="w-4 h-4 ml-2 group-hover:translate-x-1 transition-transform" />
                       </Button>

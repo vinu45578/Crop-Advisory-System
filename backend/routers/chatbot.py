@@ -13,7 +13,7 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 
 if GEMINI_API_KEY:
     genai.configure(api_key=GEMINI_API_KEY)
-    # Using gemini-2.5-flash which is the current recommended text model
+    # Using gemini-2.5-flash for high performance
     model = genai.GenerativeModel('gemini-2.5-flash')
 else:
     model = None
